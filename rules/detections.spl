@@ -1,0 +1,71 @@
+``` cheat-guardian detections in Splunk SPL
+    Assumes events are indexed as index=game sourcetype=game:telemetry with fields:
+    _time, account, device, ip, session, action, map_id, x, y, item_uid, balance, counterparty, amount
+    (Load data/events.csv with: | inputlookup or Add Data > Upload, mapping ts to _time.)
+    Each search ends with rule/account/evidence so results can feed one review queue.
+    These mirror rules/detections.sql; thresholds are identical. ```
+
+``` 1. SPEED HACK ```
+index=game sourcetype=game:telemetry action=move
+| sort 0 account _time
+| streamstats current=f window=1 last(_time) as pt last(x) as px last(y) as py last(session) as ps last(map_id) as pm by account
+| where isnotnull(pt) AND session=ps AND map_id=pm
+| eval speed = sqrt(pow(x-px,2) + pow(y-py,2)) / max(_time-pt, 0.05)
+| stats max(speed) as peak by account
+| where peak > 400
+| eval rule="speed_hack", evidence="peak ".round(peak,0)." units/s"
+| table rule account evidence
+
+``` 2. BOT CADENCE ```
+index=game sourcetype=game:telemetry
+| sort 0 account _time
+| streamstats current=f window=1 last(_time) as pt by account
+| eval gap=_time-pt
+| where isnotnull(gap) AND gap < 900
+| stats count as n avg(gap) as m stdevp(gap) as sd by account
+| eval cv = sd / m
+| where n >= 39 AND cv < 0.05
+| eval rule="bot_cadence", evidence=n." actions, timing spread ".round(cv,3)
+| table rule account evidence
+
+``` 3. MARATHON SESSION (gaps-and-islands) ```
+index=game sourcetype=game:telemetry
+| sort 0 account _time
+| streamstats current=f window=1 last(_time) as pt by account
+| eval brk = if(_time-pt >= 900, 1, 0)
+| streamstats sum(brk) as island by account
+| stats range(_time) as span by account island
+| stats max(span) as longest by account
+| where longest >= 16*3600
+| eval rule="marathon_session", evidence=round(longest/3600,1)." hours without a break"
+| table rule account evidence
+
+``` 4. ITEM DUPE ```
+index=game sourcetype=game:telemetry item_uid=* action IN ("item_acquire","craft","loot")
+| stats dc(account) as holders values(account) as account by item_uid
+| where holders > 1
+| mvexpand account
+| eval rule="item_dupe", evidence="unique item ".item_uid." held by ".holders." accounts"
+| table rule account evidence
+
+``` 5. INTEGER OVERFLOW ```
+index=game sourcetype=game:telemetry
+| stats max(balance) as hi min(balance) as lo by account
+| where hi >= 2147483000 OR lo < 0
+| eval rule="integer_overflow", evidence="balance reached ".hi
+| table rule account evidence
+
+``` 6. RMT FUNNEL ```
+index=game sourcetype=game:telemetry action=trade_in counterparty=*
+| stats dc(counterparty) as senders sum(amount) as total by account
+| where senders >= 5 AND total >= 100000000
+| eval rule="rmt_funnel", evidence="received ".total." from ".senders." accounts"
+| table rule account evidence
+
+``` 7. SHARED DEVICE ```
+index=game sourcetype=game:telemetry
+| stats dc(account) as n values(account) as account by device
+| where n >= 4
+| mvexpand account
+| eval rule="shared_device", evidence="device ".device." drives ".n." accounts"
+| table rule account evidence
